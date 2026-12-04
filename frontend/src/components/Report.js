@@ -7,7 +7,7 @@ function slugify(text) {
   return text.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 50) || "report";
 }
 
-export default function Report({ markdown, question }) {
+export default function Report({ markdown, question, citations }) {
   const ref = useRef(null);
   const [copyLabel, setCopyLabel] = useState("Copy Markdown");
 
@@ -38,6 +38,8 @@ export default function Report({ markdown, question }) {
   return (
     <section className="result" ref={ref}>
       <div className="toolbar">
+        <span className="toolbar-title">📄 Final report</span>
+        <span className="toolbar-spacer" />
         <button type="button" onClick={copy}>
           {copyLabel}
         </button>
@@ -46,7 +48,7 @@ export default function Report({ markdown, question }) {
         </button>
       </div>
       <article className="report">
-        <Markdown text={markdown} />
+        <Markdown text={markdown} citations={citations} />
       </article>
     </section>
   );

@@ -151,3 +151,83 @@ def test_all_disabled_gives_a_clear_error_pointing_at_env():
         model.invoke(["x"])       # first call reports the last real error
     with pytest.raises(RuntimeError, match=".env"):
         model.invoke(["y"])       # afterwards: nothing left to try, say how to fix it
+
+# ---- rate limits: fail fast inside the SDK, wait deliberately in OUR code ----
+
+class Flaky:
+    """Fails with `error` for the first `fail_times` calls, then succeeds."""
+
+    def __init__(self, name, error, fail_times, log):
+        self.name, self.error, self.fail_times, self.log, self.calls = name, error, fail_times, log, 0
+
+    def invoke(self, messages):
+        self.log.append(self.name)
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise self.error
+        return f"reply from {self.name}"
+
+    def bind_tools(self, tools):
+        return self
+
+
+def test_clients_are_created_with_sdk_retries_turned_off():
+    """The provider SDKs retry internally (Groq 2x, Gemini 6x, Mistral 5x), sleeping up to
+    60s each time, which hides rate limits from the fallback. Fail fast instead."""
+    pytest.importorskip("langchain_groq")
+    client = llm_module._make_client("groq", "some-model", "some-key")
+    assert client.max_retries == 0
+
+
+def test_waits_and_retries_when_every_candidate_is_rate_limited(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", lambda s: sleeps.append(s))
+    log = []
+    model, _ = build(
+        [
+            ("k1", Flaky("c1", Exception("429 rate limit"), 1, log)),
+            ("k2", Flaky("c2", Exception("429 rate limit"), 1, log)),
+        ],
+        log,
+    )
+    assert model.invoke(["x"]).startswith("reply from")
+    assert len(sleeps) == 1
+    assert 1 <= sleeps[0] <= llm_module.MAX_WAIT_SECONDS
+
+
+def test_gives_up_after_the_wait_rounds_are_used_up(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", lambda s: sleeps.append(s))
+    log = []
+    model, _ = build(
+        [("k1", Client("c1", Exception("429 rate limit"), log)), ("k2", Client("c2", Exception("429 rate limit"), log))],
+        log,
+    )
+    with pytest.raises(Exception, match="429"):
+        model.invoke(["x"])
+    assert len(sleeps) == llm_module.MAX_WAIT_ROUNDS
+    assert len(log) == 2 * (llm_module.MAX_WAIT_ROUNDS + 1)
+
+
+def test_no_waiting_when_a_later_candidate_succeeds(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", lambda s: sleeps.append(s))
+    log = []
+    model, _ = build(
+        [("k1", Client("c1", Exception("429 rate limit"), log)), ("k2", Client("c2", None, log))], log
+    )
+    assert model.invoke(["x"]) == "reply from c2"
+    assert sleeps == []
+
+
+def test_no_waiting_for_errors_that_are_not_rate_limits(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(llm_module.time, "sleep", lambda s: sleeps.append(s))
+    log = []
+    model, _ = build(
+        [("k1", Client("c1", ValueError("bad request"), log)), ("k2", Client("c2", ValueError("bad request"), log))],
+        log,
+    )
+    with pytest.raises(ValueError):
+        model.invoke(["x"])
+    assert sleeps == [] and len(log) == 2

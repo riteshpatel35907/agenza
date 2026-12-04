@@ -9,7 +9,9 @@ Configure models and keys in .env (same format as before):
 
 Every (model, key) pair becomes one candidate. If a call fails, the next
 candidate is tried. Two kinds of failure get special treatment:
-  - rate limit (429): that key goes on a short cooldown, then comes back.
+  - rate limit (429): that key goes on a short cooldown, then comes back. If EVERY
+    candidate is rate-limited, we wait (visibly, in the log) and try the list again a
+    couple of times before giving up.
   - permanent (bad key, no access, unknown model): that candidate is switched off
     for the rest of the run and a clear message tells you to fix .env. Retrying
     can never fix these, it would only slow every request down.
@@ -31,21 +33,29 @@ PROVIDERS = {"groq": "GROQ", "gemini": "GEMINI", "mistral": "MISTRAL"}
 
 _MODEL_VAR = re.compile(r"^([A-Z]+)_MODEL_(\d+)$")
 
+# When every candidate is rate-limited we wait and retry the whole list.
+MAX_WAIT_ROUNDS = 2      # how many times to wait-and-retry before giving up
+MAX_WAIT_SECONDS = 30    # longest single wait
+
 
 def _make_client(provider: str, model: str, api_key: str):
     # Imported lazily so you only need the packages for providers you use.
+    #
+    # max_retries=0: each SDK otherwise retries by itself (Groq 2x, Gemini 6x, Mistral 5x),
+    # sleeping up to 60s per retry INSIDE one provider, while we have other keys and
+    # models ready. Failing fast lets FallbackChatModel switch immediately.
     if provider == "groq":
         from langchain_groq import ChatGroq
 
-        return ChatGroq(model=model, api_key=api_key, temperature=0.3)
+        return ChatGroq(model=model, api_key=api_key, temperature=0.3, max_retries=0)
     if provider == "gemini":
         from langchain_google_genai import ChatGoogleGenerativeAI
 
-        return ChatGoogleGenerativeAI(model=model, api_key=api_key, temperature=0.3)
+        return ChatGoogleGenerativeAI(model=model, api_key=api_key, temperature=0.3, max_retries=0)
     if provider == "mistral":
         from langchain_mistralai import ChatMistralAI
 
-        return ChatMistralAI(model=model, api_key=api_key, temperature=0.3)
+        return ChatMistralAI(model=model, api_key=api_key, temperature=0.3, max_retries=0)
     raise ValueError(f"Unknown provider '{provider}'")
 
 
@@ -99,30 +109,54 @@ class FallbackChatModel:
         cooling.sort(key=lambda pair: pair[0])
         return [c for _, c in ready] + [c for _, c in cooling]
 
-    def invoke(self, messages):
-        candidates = self._ordered()
-        if not candidates:
-            raise RuntimeError(
-                "Every configured model/key was switched off (invalid key or unknown model). "
-                "Fix your .env file and restart the server."
-            )
+    def _seconds_until_ready(self) -> float:
+        """How long until the soonest-available candidate comes off cooldown (capped)."""
+        now = time.time()
+        soonest = min(
+            self._pools[c["provider"]].available_at(c["key"])
+            for c in self._candidates
+            if _candidate_id(c) not in self._disabled
+        )
+        return max(1.0, min(soonest - now, MAX_WAIT_SECONDS))
 
+    def invoke(self, messages):
         last_exc = None
-        for c in candidates:
-            try:
-                return c["llm"].invoke(messages)
-            except Exception as exc:
-                last_exc = exc
-                if looks_permanent(exc):
-                    self._disabled.add(_candidate_id(c))
-                    log.error(
-                        "Switching off %s/%s (%s key #%s) for this run: %s. Fix it in your .env file.",
-                        c["provider"], c["model"], c["provider"], c.get("key_no", "?"), str(exc)[:150],
-                    )
-                    continue
-                if looks_like_rate_limit(exc):
-                    self._pools[c["provider"]].mark_limited(c["key"])
-                log.warning("%s/%s failed, trying next candidate: %s", c["provider"], c["model"], exc)
+        for attempt in range(MAX_WAIT_ROUNDS + 1):
+            candidates = self._ordered()
+            if not candidates:
+                raise RuntimeError(
+                    "Every configured model/key was switched off (invalid key or unknown model). "
+                    "Fix your .env file and restart the server."
+                )
+
+            rate_limited = False
+            for c in candidates:
+                try:
+                    return c["llm"].invoke(messages)
+                except Exception as exc:
+                    last_exc = exc
+                    if looks_permanent(exc):
+                        self._disabled.add(_candidate_id(c))
+                        log.error(
+                            "Switching off %s/%s (%s key #%s) for this run: %s. Fix it in your .env file.",
+                            c["provider"], c["model"], c["provider"], c.get("key_no", "?"), str(exc)[:150],
+                        )
+                        continue
+                    if looks_like_rate_limit(exc):
+                        self._pools[c["provider"]].mark_limited(c["key"])
+                        rate_limited = True
+                    log.warning("%s/%s failed, trying next candidate: %s", c["provider"], c["model"], exc)
+
+            # Every candidate failed. Only worth waiting if rate limits were involved.
+            if not rate_limited or attempt == MAX_WAIT_ROUNDS:
+                break
+            wait = self._seconds_until_ready()
+            log.warning(
+                "Every model is rate-limited. Waiting %.0fs, then trying again (%d of %d).",
+                wait, attempt + 1, MAX_WAIT_ROUNDS,
+            )
+            time.sleep(wait)
+
         raise last_exc
 
 

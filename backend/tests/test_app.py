@@ -67,3 +67,18 @@ def test_stream_response_carries_cors_header(monkeypatch):
         "/api/research", params={"question": "compare A and B"}, headers={"Origin": "http://localhost:3000"}
     )
     assert res.headers.get("access-control-allow-origin") == "http://localhost:3000"
+
+
+def test_steps_carry_structured_data_and_timing(monkeypatch):
+    graph = build_graph(FakeLLM(happy_responder()), make_fake_tools())
+    monkeypatch.setattr(app_module, "get_graph", lambda: graph)
+
+    res = TestClient(app_module.app).get("/api/research", params={"question": "compare A and B"})
+    steps = [e for e in events_from(res) if e["type"] == "step"]
+
+    assert steps[0]["data"]["sub_questions"] == ["What is A?", "What is B?"]
+    assert steps[1]["data"]["question"] == "What is A?"
+    assert steps[1]["data"]["tools"][0]["name"] == "web_search"
+    assert steps[3]["data"]["draft"] == 1 and steps[3]["data"]["words"] > 0
+    assert steps[4]["data"]["verdict"] == "pass"
+    assert all(isinstance(s["t"], float) for s in steps)

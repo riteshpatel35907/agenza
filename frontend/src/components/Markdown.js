@@ -6,8 +6,8 @@
  * that can appear are http(s) ones matched by the patterns below.
  */
 
-// code | **bold** | [text](url) | bare url
-const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\[[^\]]+\]\(https?:\/\/[^\s)]+\))|(https?:\/\/[^\s<)]+)/g;
+// code | **bold** | [text](url) | bare url | [n] citation
+const INLINE = /(`[^`]+`)|(\*\*[^*]+\*\*)|(\[[^\]]+\]\(https?:\/\/[^\s)]+\))|(https?:\/\/[^\s<)]+)|(\[\d{1,3}\])/g;
 
 function ExternalLink({ href, children }) {
   return (
@@ -17,7 +17,7 @@ function ExternalLink({ href, children }) {
   );
 }
 
-function renderInline(text, keyPrefix) {
+function renderInline(text, keyPrefix, citations = []) {
   const re = new RegExp(INLINE.source, "g");
   const out = [];
   let last = 0;
@@ -39,6 +39,18 @@ function renderInline(text, keyPrefix) {
         <ExternalLink key={key} href={link[2]}>
           {link[1]}
         </ExternalLink>
+      );
+    } else if (m[5]) {
+      // [n] -> a small chip that jumps to the n-th source (only if that source exists)
+      const href = citations[Number(token.slice(1, -1)) - 1];
+      out.push(
+        href ? (
+          <a key={key} className="cite-chip" href={href} target="_blank" rel="noopener noreferrer" title={href}>
+            {token.slice(1, -1)}
+          </a>
+        ) : (
+          token
+        )
       );
     } else {
       const url = token.replace(/[.,;:!?]+$/, ""); // trailing punctuation isn't part of the URL
@@ -63,7 +75,7 @@ function splitRow(row) {
   return row.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
 }
 
-export default function Markdown({ text }) {
+export default function Markdown({ text, citations = [] }) {
   const lines = text.split("\n");
   const blocks = [];
   let i = 0;
@@ -85,7 +97,7 @@ export default function Markdown({ text }) {
               <thead>
                 <tr>
                   {data[0].map((cell, j) => (
-                    <th key={j}>{renderInline(cell, `${id}h${j}`)}</th>
+                    <th key={j}>{renderInline(cell, `${id}h${j}`, citations)}</th>
                   ))}
                 </tr>
               </thead>
@@ -93,7 +105,7 @@ export default function Markdown({ text }) {
                 {data.slice(1).map((row, r) => (
                   <tr key={r}>
                     {row.map((cell, j) => (
-                      <td key={j}>{renderInline(cell, `${id}r${r}c${j}`)}</td>
+                      <td key={j}>{renderInline(cell, `${id}r${r}c${j}`, citations)}</td>
                     ))}
                   </tr>
                 ))}
@@ -114,7 +126,7 @@ export default function Markdown({ text }) {
       blocks.push(
         <Tag key={id}>
           {items.map((item, j) => (
-            <li key={j}>{renderInline(item, `${id}i${j}`)}</li>
+            <li key={j}>{renderInline(item, `${id}i${j}`, citations)}</li>
           ))}
         </Tag>
       );
@@ -124,9 +136,9 @@ export default function Markdown({ text }) {
     const heading = line.match(HEADING);
     if (heading) {
       const Tag = `h${heading[1].length}`;
-      blocks.push(<Tag key={id}>{renderInline(heading[2], id)}</Tag>);
+      blocks.push(<Tag key={id}>{renderInline(heading[2], id, citations)}</Tag>);
     } else if (line.trim()) {
-      blocks.push(<p key={id}>{renderInline(line, id)}</p>);
+      blocks.push(<p key={id}>{renderInline(line, id, citations)}</p>);
     }
     i++;
   }

@@ -242,3 +242,28 @@ def test_forced_final_answer_gets_clean_text_not_tool_history():
     assert "https://example.com/again" in sent[-1].content      # gathered material is passed as text
     assert "do not try to call" in sent[0].content.lower()      # and the model is told no tools exist
     assert events[1][1]["findings"][0]["sources"] == ["https://example.com/again"]
+
+
+def test_url_from_a_failed_page_read_is_not_a_valid_source():
+    """A URL the model invented and tried to read (read fails) must not become a citation."""
+    from langchain_core.tools import tool
+
+    @tool
+    def web_search(query: str) -> str:
+        """Search."""
+        return "No results found."
+
+    @tool
+    def read_webpage(url: str) -> str:
+        """Reader that always fails."""
+        return f"Could not read {url}: boom"
+
+    def respond(kind, role, messages):
+        if role == "researcher":
+            if not has_tool_result(messages):
+                return tool_call("read_webpage", {"url": "https://invented.example/page"})
+            return AIMessage(content="Fact.\nSOURCES:\nhttps://invented.example/page")
+        return happy_responder(subs=("x",))(kind, role, messages)
+
+    _, events = run(FakeLLM(respond), [web_search, read_webpage])
+    assert events[1][1]["findings"][0]["sources"] == []

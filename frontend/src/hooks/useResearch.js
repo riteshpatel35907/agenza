@@ -61,7 +61,7 @@ export function useResearch() {
         }
 
         if (msg.type === "step") {
-          setSteps((prev) => [...prev, { node: msg.node, detail: msg.detail }]);
+          setSteps((prev) => [...prev, { node: msg.node, detail: msg.detail, data: msg.data, t: msg.t }]);
         } else if (msg.type === "report") {
           setReport(msg.text);
           setStatus("done");
@@ -77,7 +77,9 @@ export function useResearch() {
       // whole research job. We stop it and tell the user instead.
       es.onerror = () => {
         if (!isCurrent()) return;
-        setError(`Lost connection to the backend at ${API_URL}. Is it running?`);
+        setError(
+          `Lost connection to the backend at ${API_URL}. It may be down, still waking up, or blocking this site (check CORS / FRONTEND_ORIGINS).`
+        );
         setStatus("error");
         close();
       };

@@ -138,6 +138,23 @@ def _today() -> str:
     return date.today().strftime("%B %d, %Y")
 
 
+def _describe_tool_call(call: dict, output: str) -> dict:
+    """A small, display-friendly record of one tool call: which tool, what it was
+    given, and whether it worked."""
+    args = call.get("args") or {}
+    name = call["name"]
+    if name == "web_search":
+        ok = output.startswith("Search results for")
+        arg = str(args.get("query", ""))
+    elif name == "read_webpage":
+        ok = output.startswith("Content of ")
+        arg = str(args.get("url", ""))
+    else:
+        ok = not output.startswith(("Tool error", "Unknown tool"))
+        arg = ""
+    return {"name": name, "arg": arg[:300], "ok": ok}
+
+
 # ---------------------------------------------------------------------------
 # Routing: the two decisions in the graph
 # ---------------------------------------------------------------------------
@@ -183,6 +200,7 @@ def build_graph(llm, tools):
             HumanMessage(content=f"Overall topic: {state['question']}\nSub-question: {sub_question}"),
         ]
         seen_urls: set[str] = set()   # every URL the tools really returned
+        tools_used: list[dict] = []   # what the researcher actually did, shown in the UI
         gathered: list[str] = []      # raw tool output, kept as plain text for the fallback below
 
         for _ in range(MAX_TOOL_ROUNDS):
@@ -201,8 +219,12 @@ def build_graph(llm, tools):
                     except Exception as exc:   # a failing tool must not kill the run
                         output = f"Tool error: {exc}"
                 gathered.append(f"[{call['name']}] {output}")
-                seen_urls.update(extract_urls(output))
-                if call["name"] == "read_webpage":
+                tools_used.append(_describe_tool_call(call, output))
+                # Only SUCCESSFUL tool results can make a URL citable. Error messages often
+                # repeat the URL the model asked for (even one it invented), so they are ignored.
+                if call["name"] == "web_search" and output.startswith("Search results for"):
+                    seen_urls.update(extract_urls(output))
+                elif call["name"] == "read_webpage" and output.startswith("Content of "):
                     seen_urls.add(str(call["args"].get("url", "")).strip())
                 messages.append(ToolMessage(content=output, tool_call_id=call["id"]))
         else:
@@ -228,7 +250,7 @@ def build_graph(llm, tools):
             if url in seen_urls and url not in cited:
                 cited.append(url)
 
-        finding = {"question": sub_question, "summary": body.strip() or answer, "sources": cited}
+        finding = {"question": sub_question, "summary": body.strip() or answer, "sources": cited, "tools": tools_used}
         return {"findings": [finding], "current": state["current"] + 1}
 
     def writer(state: ResearchState):
@@ -309,3 +331,23 @@ def describe_update(node: str, update: dict) -> str:
             return f"Critic wants changes: {update.get('critique', '')}"
         return "Critic approved the report"
     return node
+
+
+def describe_data(node: str, update: dict) -> dict:
+    """Structured version of describe_update, so the UI can draw each stage
+    properly instead of parsing a sentence."""
+    if node == "planner":
+        return {"sub_questions": update.get("sub_questions", [])}
+    if node == "researcher":
+        finding = update["findings"][0]
+        return {
+            "question": finding["question"],
+            "summary": finding["summary"][:2500],
+            "sources": finding["sources"],
+            "tools": finding.get("tools", []),
+        }
+    if node == "writer":
+        return {"draft": update.get("drafts", 1), "words": len((update.get("draft") or "").split())}
+    if node == "critic":
+        return {"verdict": update.get("verdict", "pass"), "feedback": update.get("critique", "")}
+    return {}
